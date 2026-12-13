@@ -364,7 +364,7 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Heebo','system-ui',
     <div class="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 mb-4">
       <p class="text-[11px] text-amber-800 leading-relaxed">
         הקישור <b>מתעדכן אוטומטית</b> — כל שינוי שתעשו בגאנט נשמר גם בו, ואין צורך לשלוח קישור חדש.
-        כל מי שיש לו את הקישור רואה את התוכן, אבל רק מי שיודע את הסיסמה יכול לשנות אותו.
+        כל מי שיש לו את הקישור רואה את התוכן. לעדכון או מחיקה נדרש מפתח עריכה סודי שנשמר רק בדפדפן שיצר את הקישור.
       </p>
     </div>
 
@@ -2292,10 +2292,7 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Heebo','system-ui',
   };
 
   /* ---------- שיתוף בענן: קישור קצר וקבוע שמתעדכן ---------- */
-  const PW_KEY = STORE + "-pw";
   const cloudAvailable = () => location.protocol === "http:" || location.protocol === "https:";
-  const getPw = () => { try { return localStorage.getItem(PW_KEY) || ""; } catch (e) { return ""; } };
-  const setPw = v => { try { v ? localStorage.setItem(PW_KEY, v) : localStorage.removeItem(PW_KEY); } catch (e) {} };
 
   async function api(method, path, body) {
     const r = await fetch(path, {
@@ -2308,38 +2305,26 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Heebo','system-ui',
     return { ok: r.ok, status: r.status, json };
   }
 
-  /** שואל סיסמה בחלון הכניסה הקיים (ללא כניסה למצב עריכה) ומחזיר את מה שהוקלד, או null */
-  let loginResolve = null;
-  function askPassword(title) {
-    return new Promise(resolve => { loginResolve = resolve; openLogin(title); });
-  }
-
   /** הפרויקט כפי שנשמר בענן — בלי שדות פנימיים */
   function cloudData(proj) {
     const o = JSON.parse(JSON.stringify(proj));
-    delete o._seq; delete o.shareId;
+    delete o._seq; delete o.shareId; delete o.shareToken;
     return o;
   }
 
   let lastSync = null, syncFailShown = false;
 
-  /** שומר פרויקט בענן (יוצר קישור אם עדיין אין). interactive=true רשאי לבקש סיסמה. מחזיר את מזהה הקישור */
-  async function pushShare(proj, interactive) {
+  /** שומר פרויקט בענן (יוצר קישור אם עדיין אין). לא נדרשת סיסמה: יצירה פתוחה, ועדכון מוכיח זהות
+   *  בעזרת מפתח העריכה של הקישור, שנוצר בשרת בעת היצירה ונשמר בדפדפן הזה. מחזיר את מזהה הקישור */
+  async function pushShare(proj) {
     if (!cloudAvailable()) throw new Error("שיתוף בענן זמין רק באתר המותקן, לא בפתיחה מקובץ מקומי");
-    let pw = getPw();
-    if (!pw) {
-      if (!interactive) return null;
-      pw = await askPassword("אימות סיסמה לשיתוף");
-      if (!pw) return null;
-    }
-    const r = await api("POST", "/api/share", { id: proj.shareId || undefined, data: cloudData(proj), password: pw });
-    if (r.status === 401) { setPw(""); throw new Error("הסיסמה שגויה"); }
-    if (r.status === 503) throw new Error("השיתוף בענן עדיין לא הוגדר בשרת (חסרה סיסמת עריכה)");
+    const r = await api("POST", "/api/share", { id: proj.shareId || undefined, token: proj.shareToken || undefined, data: cloudData(proj) });
+    if (r.status === 401) throw new Error("אין הרשאה לעדכן את הקישור הזה (הוא נוצר בדפדפן אחר). אפשר להפסיק את השיתוף וליצור קישור חדש");
     if (r.status === 413) throw new Error("הפרויקט גדול מדי לשיתוף");
     if (!r.ok || !r.json || !r.json.id) throw new Error("השמירה בענן נכשלה");
-    setPw(pw);
-    if (proj.shareId !== r.json.id) {
+    if (proj.shareId !== r.json.id || r.json.token) {
       proj.shareId = r.json.id;
+      if (r.json.token) proj.shareToken = r.json.token;        // חדש: השרת מחזיר את המפתח פעם אחת בלבד
       if (proj === state) save(true); else { try { localStorage.setItem(STORE, JSON.stringify(workspace)); } catch (e) {} }
       renderProjects();
     }
@@ -2351,11 +2336,11 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Heebo','system-ui',
   /** שמירה אוטומטית של פרויקט משותף, מרוכזת לפי פרויקט כדי לא להציף את השרת */
   const syncTimers = new Map();
   function queueCloudSync(proj) {
-    if (!proj || !proj.shareId || viewOnly || loading || !cloudAvailable() || !getPw()) return;
+    if (!proj || !proj.shareId || !proj.shareToken || viewOnly || loading || !cloudAvailable()) return;
     clearTimeout(syncTimers.get(proj.id));
     syncTimers.set(proj.id, setTimeout(async () => {
       syncTimers.delete(proj.id);
-      try { await pushShare(proj, false); }
+      try { await pushShare(proj); }
       catch (e) {
         if (!syncFailShown) { syncFailShown = true; toast(`העדכון בקישור המשותף נכשל: ${e.message}`, true); }
       }
@@ -2389,7 +2374,7 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Heebo','system-ui',
     const btn = $("btnShare");
     btn.disabled = true;
     try {
-      const id = await pushShare(state, true);
+      const id = await pushShare(state);
       if (!id) return;
       openShare(location.href.split("#")[0] + "#s=" + id);
     } catch (e) { toast(e.message || "יצירת הקישור נכשלה", true); }
@@ -2400,14 +2385,12 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Heebo','system-ui',
     const id = state.shareId;
     if (!id) { closeShare(); return; }
     if (!confirm("להפסיק את השיתוף? הקישור יפסיק לעבוד לכל מי ששלחת לו.")) return;
-    const pw = getPw() || await askPassword("אימות סיסמה");
-    if (!pw) return;
     try {
-      const r = await api("DELETE", "/api/share", { id, password: pw });
-      if (r.status === 401) { setPw(""); toast("הסיסמה שגויה", true); return; }
+      const r = await api("DELETE", "/api/share", { id, token: state.shareToken || undefined });
+      if (r.status === 401) { toast("אין הרשאה להפסיק את הקישור הזה (הוא נוצר בדפדפן אחר)", true); return; }
       if (!r.ok) { toast("ההפסקה נכשלה", true); return; }
     } catch (e) { toast("ההפסקה נכשלה", true); return; }
-    delete state.shareId;
+    delete state.shareId; delete state.shareToken;
     save(true);
     renderProjects();
     closeShare();
@@ -2493,8 +2476,7 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Heebo','system-ui',
   }
 
   const loginModal = () => $("loginModal");
-  function openLogin(title) {
-    $("loginTitle").textContent = typeof title === "string" ? title : "כניסה לעריכה";
+  function openLogin() {
     $("loginPass").value = "";
     $("loginErr").classList.add("hidden");
     loginModal().classList.remove("hidden");
@@ -2503,10 +2485,9 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Heebo','system-ui',
   }
   const closeLogin = () => {
     loginModal().classList.add("hidden"); loginModal().classList.remove("flex");
-    if (loginResolve) { const r = loginResolve; loginResolve = null; r(null); }   // בוטל — בקשת הסיסמה נענית ב-null
   };
 
-  $("btnUnlock").addEventListener("click", () => openLogin());
+  $("btnUnlock").addEventListener("click", openLogin);
   $("btnCloseLogin").addEventListener("click", closeLogin);
   loginModal().addEventListener("click", e => { if (e.target === loginModal()) closeLogin(); });
 
@@ -2514,26 +2495,17 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Heebo','system-ui',
     e.preventDefault();
     const pw = $("loginPass").value;
 
-    /* מצב "בקשת סיסמה" (לשיתוף/הפסקת שיתוף): רק מחזירים את מה שהוקלד */
-    if (loginResolve) {
-      const done = loginResolve; loginResolve = null;
-      closeLogin();
-      done(pw);
-      return;
-    }
-
     /* באתר המותקן הסיסמה נבדקת בשרת. אם השרת לא זמין או לא הוגדר — בודקים מקומית */
-    let ok = null, serverOk = false;
+    let ok = null;
     if (cloudAvailable()) {
       try {
         const r = await api("POST", "/api/auth", { password: pw });
-        if (r.status === 200) { ok = true; serverOk = true; }
+        if (r.status === 200) ok = true;
         else if (r.status === 401) ok = false;
       } catch (err) { /* נפילה לבדיקה מקומית */ }
     }
     if (ok === null) ok = await sha256(pw) === EDIT_HASH;
     if (!ok) { $("loginErr").classList.remove("hidden"); $("loginPass").select(); return; }
-    if (serverOk) setPw(pw);                      // נדרש לשמירה אוטומטית של פרויקטים משותפים
     closeLogin();
     unlockNow(true);
     toast("מצב עריכה פעיל");
@@ -2543,7 +2515,6 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Heebo','system-ui',
   const passModal = () => $("passModal");
   $("btnLock").addEventListener("click", () => {
     try { localStorage.removeItem(UNLOCK_KEY); } catch (e) {}
-    setPw("");
     location.reload();
   });
   $("btnChangePass").addEventListener("click", () => {
